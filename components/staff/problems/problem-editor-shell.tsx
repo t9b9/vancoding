@@ -154,6 +154,12 @@ export function ProblemEditorShell({ problemId }: { problemId: string }) {
       toast.success("Tests updated");
     },
   });
+  const saveJunitGrader = trpc.staff.problems.saveJunitGrader.useMutation({
+    onSuccess: () => {
+      invalidateProblemQueries();
+      toast.success("JUnit grader saved");
+    },
+  });
   const submitForReview = trpc.staff.problems.submitForReview.useMutation({
     onSuccess: () => {
       invalidateProblemQueries();
@@ -219,6 +225,8 @@ export function ProblemEditorShell({ problemId }: { problemId: string }) {
   const [metadataTags, setMetadataTags] = useState<EmblorTag[]>([]);
   const [activeTagIndex, setActiveTagIndex] = useState<number | null>(null);
   const [testCases, setTestCases] = useState<TestCaseRow[]>([]);
+  const [junitTestSource, setJunitTestSource] = useState("");
+  const [junitStudentFileName, setJunitStudentFileName] = useState("Main.java");
   const [testCaseModalOpen, setTestCaseModalOpen] = useState(false);
   const [activeTestCase, setActiveTestCase] = useState<TestCaseRow | null>(null);
   const [languageState, setLanguageState] = useState<
@@ -242,6 +250,8 @@ export function ProblemEditorShell({ problemId }: { problemId: string }) {
             explanation?: string | null;
           }>) ?? [],
       });
+      setJunitTestSource(data.version.junitTestSource ?? "");
+      setJunitStudentFileName(data.version.junitStudentFileName);
       setMetadataState({
         slug: data.slug,
         visibility: data.visibility,
@@ -479,6 +489,14 @@ export function ProblemEditorShell({ problemId }: { problemId: string }) {
         ...serializeTestCase(test),
         strength: test.strength ?? 0,
       })),
+    });
+  };
+
+  const handleSaveJunitGrader = () => {
+    saveJunitGrader.mutate({
+      problemId,
+      studentFileName: junitStudentFileName,
+      testSource: junitTestSource.trim() ? junitTestSource : null,
     });
   };
 
@@ -1132,6 +1150,69 @@ export function ProblemEditorShell({ problemId }: { problemId: string }) {
         </TabsContent>
 
         <TabsContent value="tests" className="space-y-6">
+          <Card>
+            <CardHeader>
+              <CardTitle>Java JUnit grader</CardTitle>
+              <p className="font-mono text-sm text-muted-foreground">
+                Optional, versioned hidden grader for Java class and method assignments. When
+                configured, Java submissions run this suite synchronously through OnlineCompiler;
+                other languages continue using the existing input/output cases.
+              </p>
+            </CardHeader>
+            <CardContent className="space-y-4">
+              <Alert>
+                <FileText className="h-4 w-4" />
+                <AlertTitle className="font-mono">Hidden grader source</AlertTitle>
+                <AlertDescription className="font-mono">
+                  Grader source is only returned to staff and is sent to OnlineCompiler with each
+                  Java submission. Test names and assertion messages are not shown to solvers.
+                  Keep the top-level test class package-private; the grader filename is fixed.
+                  Configure ONLINECOMPILER_API_KEY in each server environment before enabling it.
+                </AlertDescription>
+              </Alert>
+              <div className="space-y-2">
+                <Label htmlFor="junit-student-file" className="font-mono text-sm font-bold">
+                  Student source filename
+                </Label>
+                <Input
+                  id="junit-student-file"
+                  className="rounded-none font-mono"
+                  value={junitStudentFileName}
+                  onChange={(event) => setJunitStudentFileName(event.target.value)}
+                  placeholder="Main.java"
+                />
+              </div>
+              <div className="space-y-2">
+                <Label htmlFor="junit-grader-source" className="font-mono text-sm font-bold">
+                  JUnit test source
+                </Label>
+                <Textarea
+                  id="junit-grader-source"
+                  className="min-h-72 rounded-none font-mono text-sm"
+                  value={junitTestSource}
+                  onChange={(event) => setJunitTestSource(event.target.value)}
+                  placeholder={
+                    "import org.junit.jupiter.api.Test;\n\nclass MainTest {\n  @Test\n  void checksTheSolution() {\n    // Add assertions for the assigned class or method.\n  }\n}"
+                  }
+                  spellCheck={false}
+                />
+              </div>
+              <div className="flex justify-end">
+                <Button
+                  className="rounded-none font-mono"
+                  onClick={handleSaveJunitGrader}
+                  disabled={saveJunitGrader.isPending}
+                >
+                  {saveJunitGrader.isPending ? (
+                    <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                  ) : (
+                    <Save className="mr-2 h-4 w-4" />
+                  )}
+                  Save JUnit grader
+                </Button>
+              </div>
+            </CardContent>
+          </Card>
           <Card>
             <CardHeader className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
               <div>

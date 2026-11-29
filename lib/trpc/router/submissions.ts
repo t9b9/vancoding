@@ -9,6 +9,7 @@ import {
 import { hashSourceCode } from "@/lib/submissions/hash";
 import { simulateSampleRun } from "@/lib/submissions/simulator";
 import {
+  type JudgeSummary,
   type SampleRunResult,
   type SubmissionFilterMetadata,
   type SubmissionHistoryEntry,
@@ -28,6 +29,9 @@ import { z } from "zod";
 import { dispatchSubmissionToJudge, publishManualReviewMessage } from "@/lib/judge/dispatcher";
 import { isStaffRole } from "@/lib/auth/permissions";
 import { recordSubmissionEvent } from "@/lib/observability/metrics";
+import { runOnlineCompilerJUnit } from "@/lib/judge/onlinecompiler";
+import { logger } from "@/lib/logger";
+import { env } from "@/lib/env";
 
 const codeInputSchema = z.object({
   problemId: z.string().cuid(),
@@ -89,6 +93,14 @@ export const submissionsRouter = router({
       getRunnableProblem(input.problemId),
       ensureLanguage(input.languageCode),
     ]);
+
+    if (problem.currentVersion.junitTestSource && problem.judgeMode !== "MANUAL") {
+      throw new TRPCError({
+        code: "BAD_REQUEST",
+        message:
+          "Run Sample is unavailable for JUnit-graded assignments. Submit to run the grader.",
+      });
+    }
 
     const samples = parseProblemSamples(problem.currentVersion.samples);
     const testCases = mapTestCases(problem.currentVersion.testCases, samples);
@@ -360,6 +372,8 @@ type RunnableProblem = {
   currentVersion: {
     id: string;
     samples: Prisma.JsonValue | null;
+    junitTestSource: string | null;
+    junitStudentFileName: string;
     testCases: Array<{ ordinal: number; kind: TestCaseKind }>;
   };
 };
@@ -381,6 +395,8 @@ async function getRunnableProblem(problemId: string): Promise<RunnableProblem> {
         select: {
           id: true,
           samples: true,
+          junitTestSource: true,
+          junitStudentFileName: true,
           testCases: {
             select: {
               ordinal: true,
@@ -444,6 +460,24 @@ async function enqueueSubmission(params: {
   const requiresManualReview = problem.judgeMode !== "AUTO";
   const manualOnly = problem.judgeMode === "MANUAL";
   const codeHash = hashSourceCode(params.sourceCode);
+
+  if (!manualOnly && problem.currentVersion.junitTestSource) {
+    if (language.code !== "java") {
+      throw new TRPCError({
+        code: "BAD_REQUEST",
+        message: "The JUnit grader is configured for Java submissions only.",
+      });
+    }
+    return enqueueJUnitSubmission({
+      params,
+      problem,
+      language,
+      codeHash,
+      requiresManualReview,
+      testSource: problem.currentVersion.junitTestSource,
+    });
+  }
+
   const submission = await prisma.submission.create({
     data: {
       userId: params.userId,
@@ -503,6 +537,146 @@ async function enqueueSubmission(params: {
         message: "Judge queue is unavailable. Please retry in a moment.",
       });
     }
+  }
+
+  return submission.id;
+}
+
+async function enqueueJUnitSubmission({
+  params,
+  problem,
+  language,
+  codeHash,
+  requiresManualReview,
+  testSource,
+}: {
+  params: {
+    userId: string;
+    problemId: string;
+    languageCode: string;
+    sourceCode: string;
+    stdin?: string;
+    contestContext?: { contestId: string };
+  };
+  problem: RunnableProblem;
+  language: { code: string; displayName: string };
+  codeHash: string;
+  requiresManualReview: boolean;
+  testSource: string;
+}) {
+  const externalRef = nanoid();
+  const startedAt = new Date();
+  recordSubmissionEvent({
+    event: "enqueued",
+    language: language.code,
+    manual: requiresManualReview,
+  });
+
+  let result: Awaited<ReturnType<typeof runOnlineCompilerJUnit>>;
+  try {
+    result = await runOnlineCompilerJUnit({
+      apiKey: env.ONLINECOMPILER_API_KEY,
+      sourceCode: params.sourceCode,
+      studentFileName: problem.currentVersion.junitStudentFileName,
+      testSource,
+      externalRef,
+    });
+  } catch (error) {
+    recordSubmissionEvent({
+      event: "failed",
+      language: language.code,
+      manual: requiresManualReview,
+    });
+    logger.error({ error, problemId: problem.id }, "OnlineCompiler JUnit judging failed");
+    throw new TRPCError({
+      code: "INTERNAL_SERVER_ERROR",
+      message: "The JUnit judge is unavailable. No submission was saved; please try again.",
+    });
+  }
+
+  const finishedAt = new Date();
+  const verdictCode = requiresManualReview ? "MANUAL_PENDING" : result.verdictCode;
+  const status = requiresManualReview
+    ? SubmissionStatus.MANUAL_PENDING
+    : result.verdictCode === "AC"
+      ? SubmissionStatus.SUCCEEDED
+      : SubmissionStatus.FAILED;
+  const autoSummary: JudgeSummary = {
+    verdictCode: result.verdictCode,
+    passed: result.passed,
+    failed: result.cases.filter((test) => ["WA", "TLE", "MLE"].includes(test.verdictCode)).length,
+    errored: result.cases.filter((test) => test.verdictCode === "RE" || test.verdictCode === "CE")
+      .length,
+    total: result.total,
+    runtimeMs: result.runtimeMs ?? 0,
+    memoryKb: 0,
+    startedAt,
+    finishedAt,
+  };
+  const metadata: Prisma.InputJsonObject & { autoSummary?: JudgeSummary } = {
+    sourceCode: params.sourceCode,
+    stdin: params.stdin ?? "",
+    language: language.displayName,
+    externalRef,
+    cases: result.cases.map((test) => ({
+      ordinal: test.ordinal,
+      hidden: true,
+    })),
+    ...(requiresManualReview ? { autoSummary } : {}),
+  };
+
+  const submission = await prisma.$transaction(async (tx) => {
+    const created = await tx.submission.create({
+      data: {
+        userId: params.userId,
+        problemId: problem.id,
+        problemVersionId: problem.currentVersionId,
+        contestId: params.contestContext?.contestId ?? null,
+        languageCode: language.code,
+        status,
+        verdictCode,
+        requiresManualReview,
+        sourceCodeRef: `inline://submissions/${params.userId}/${Date.now()}`,
+        codeHash,
+        metadata,
+        createdAt: startedAt,
+        queuedAt: startedAt,
+        startedAt,
+        finishedAt,
+        score: result.score,
+        timeUsedMs: result.runtimeMs,
+        createdById: params.userId,
+        updatedById: params.userId,
+      },
+      select: {
+        id: true,
+        problemId: true,
+        userId: true,
+      },
+    });
+    await tx.submissionCaseResult.createMany({
+      data: result.cases.map((test) => ({
+        submissionId: created.id,
+        testOrdinal: test.ordinal,
+        verdictCode: test.verdictCode,
+      })),
+    });
+    return created;
+  });
+
+  recordSubmissionEvent({
+    event: "processed",
+    language: language.code,
+    manual: requiresManualReview,
+  });
+
+  if (requiresManualReview) {
+    await publishManualReviewMessage({
+      submissionId: submission.id,
+      problemId: submission.problemId,
+      userId: submission.userId,
+      reason: problem.judgeMode === "HYBRID" ? "HYBRID" : "MANUAL_ONLY",
+    });
   }
 
   return submission.id;

@@ -212,6 +212,7 @@ function buildSubmissionPayload(
   const mappedTests = mapTestCases(record.problemVersion?.testCases ?? [], samples);
   type AttachmentCase = {
     ordinal: number;
+    hidden?: boolean;
     actualOutput?: string | null;
     inputPreview?: string | null;
     expectedOutput?: string | null;
@@ -241,7 +242,7 @@ function buildSubmissionPayload(
       expectedOutput: attachment?.expectedOutput ?? testCase?.output ?? null,
       actualOutput: attachment?.actualOutput ?? null,
       stderr: attachment?.stderr ?? result.stderrRef ?? null,
-      hidden: testCase?.kind === "HIDDEN",
+      hidden: attachment?.hidden ?? testCase?.kind === "HIDDEN",
     };
   });
 

@@ -3,6 +3,8 @@ import { logger } from "@/lib/logger";
 import { createTRPCContext } from "@/lib/trpc/context";
 import { appRouter } from "@/lib/trpc/router";
 
+export const maxDuration = 90;
+
 const endpoint = "/api/trpc";
 
 const handler = (req: Request) =>

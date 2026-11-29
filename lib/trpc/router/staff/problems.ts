@@ -296,6 +296,8 @@ export const staffProblemsRouter = router({
         constraints: latestVersion.constraints,
         hints: latestVersion.hints,
         editorial: latestVersion.editorial,
+        junitTestSource: latestVersion.junitTestSource,
+        junitStudentFileName: latestVersion.junitStudentFileName,
         samples: latestVersion.samples as unknown[],
       },
       tests: {
@@ -458,6 +460,38 @@ export const staffProblemsRouter = router({
         });
       });
 
+      return true;
+    }),
+  saveJunitGrader: curatorProcedure
+    .input(
+      z.object({
+        problemId: z.string(),
+        studentFileName: z
+          .string()
+          .regex(
+            /^[A-Za-z_$][A-Za-z0-9_$]*\.java$/,
+            "Use a Java source filename, such as Main.java.",
+          ),
+        testSource: z.string().max(100_000).nullable(),
+      }),
+    )
+    .mutation(async ({ ctx, input }) => {
+      await assertProblemAccess(input.problemId, ctx.user.id, ctx.user.role);
+      const version = await prisma.problemVersion.findFirst({
+        where: { problemId: input.problemId },
+        orderBy: { versionNumber: "desc" },
+      });
+      if (!version) {
+        throw new TRPCError({ code: "NOT_FOUND" });
+      }
+      await prisma.problemVersion.update({
+        where: { id: version.id },
+        data: {
+          junitStudentFileName: input.studentFileName,
+          junitTestSource: input.testSource?.trim() ? input.testSource : null,
+          updatedById: ctx.user.id,
+        },
+      });
       return true;
     }),
   updateLanguages: curatorProcedure

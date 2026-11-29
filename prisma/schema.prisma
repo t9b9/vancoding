@@ -392,6 +392,8 @@ model ProblemVersion {
   hints             String?
   editorial         String?
   samples           Json
+  junitTestSource   String?          @db.Text
+  junitStudentFileName String        @default("Main.java")
   dataHash          String?
   createdById       String?
   updatedById       String?
